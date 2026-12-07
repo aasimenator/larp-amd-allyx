@@ -45,6 +45,9 @@ pub struct Arch {
     pub cache_coherent: bool,
     /// The AMD APU the table knows, if it is one.
     apu: Option<Apu>,
+    /// The RAM the firmware sets aside for the GPU alone (Armoury Crate's "GPU memory"), bytes:
+    /// the adapter's dedicated video memory. Windows does not see it.
+    carve_out: u64,
 }
 
 static ARCH: OnceLock<Arch> = OnceLock::new();
@@ -58,10 +61,18 @@ pub(crate) fn detect(device: &ID3D12Device, ids: Option<(u32, u32)>) -> Arch {
             device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut a).cast(), size_of_val(&a) as u32)
         };
         let apu = ids.filter(|&(vendor, _)| vendor == 0x1002).and_then(|(_, device)| crate::amdgen::apu(device));
+        // SAFETY: plain queries of the device's own adapter.
+        let carve_out = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .map_or(0, |d| d.DedicatedVideoMemory as u64)
+        };
         let arch = Arch {
             uma: asked.is_ok() && a.UMA.as_bool(),
             cache_coherent: asked.is_ok() && a.CacheCoherentUMA.as_bool(),
             apu,
+            carve_out,
         };
         if arch.uma {
             tracing::info!(
@@ -84,7 +95,16 @@ pub fn is_uma() -> bool {
     arch().uma
 }
 
-/// The PC's physical RAM in bytes.
+/// The RAM installed in the PC, in bytes, the GPU's carve-out included (on an APU Windows'
+/// own count leaves the carve-out out: 12 GB of a 24 GB ROG Ally X set to 12 GB of GPU memory).
+pub(crate) fn installed_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
+    let mut kib = 0u64;
+    // SAFETY: one u64 the call fills in.
+    (unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) } != 0 && kib > 0).then_some(kib << 10).or_else(physical_ram)
+}
+
+/// The RAM Windows has, in bytes (on an APU: less the GPU's carve-out).
 pub(crate) fn physical_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
@@ -95,15 +115,16 @@ pub(crate) fn physical_ram() -> Option<u64> {
 }
 
 /// The cap on the layer's GPU memory budget on a unified memory host, in bytes, from the
-/// physical RAM `ram`: `LARP_UMA_BUDGET_MB` where set (0: no cap), else half the RAM, at least
-/// 6 GiB (a Series S's title reads about 7 GB of its 10; below 6 GiB its streaming starves).
+/// installed RAM `ram` and the GPU's carve-out `carve_out`: `LARP_UMA_BUDGET_MB` where set (0: no
+/// cap), else half the RAM or the carve-out, whichever is more (memory set aside for the GPU is
+/// of no use to anything else), at least 6 GiB (a Series S's title reads about 7 GB of its 10; below 6 GiB its streaming starves).
 /// 24 GB (ROG Ally X): 12 GB for graphics, 12 GB left to Windows and the CPU side. 16 GB (ROG
 /// Ally): 8 GB. A ceiling, not a reservation: the layer takes only what it uses. `None`: no cap.
-pub(crate) fn budget_cap_for(ram: u64, asked_mb: Option<u64>) -> Option<u64> {
+pub(crate) fn budget_cap_for(ram: u64, carve_out: u64, asked_mb: Option<u64>) -> Option<u64> {
     match asked_mb {
         Some(0) => None,
         Some(mb) => Some(mb * MIB),
-        None => Some((ram / 2).max(6 * GIB)),
+        None => Some((ram / 2).max(carve_out).max(6 * GIB)),
     }
 }
 
@@ -117,11 +138,13 @@ pub(crate) fn budget_cap() -> Option<u64> {
             return None;
         }
         let asked = std::env::var("LARP_UMA_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let cap = budget_cap_for(physical_ram()?, asked);
+        let cap = budget_cap_for(installed_ram()?, arch().carve_out, asked);
         match cap {
             Some(c) => tracing::info!(
                 cap_mb = c >> 20,
-                ram_mb = physical_ram().unwrap_or(0) >> 20,
+                installed_mb = installed_ram().unwrap_or(0) >> 20,
+                windows_mb = physical_ram().unwrap_or(0) >> 20,
+                carve_out_mb = arch().carve_out >> 20,
                 "card memory: unified memory host, the layer's GPU budget is capped (LARP_UMA_BUDGET_MB; 0 for none)"
             ),
             None => tracing::info!("card memory: unified memory host, no cap (LARP_UMA_BUDGET_MB=0)"),
@@ -388,15 +411,17 @@ pub fn probe() -> anyhow::Result<String> {
             .is_ok()
             && o.GPUUploadHeapSupported.as_bool()
     };
-    let ram = physical_ram().unwrap_or(0);
+    let ram = installed_ram().unwrap_or(0);
+    let windows_ram = physical_ram().unwrap_or(0);
     writeln!(out, "adapter            {name} ({:04x}:{:04x})", ids.0, ids.1)?;
     writeln!(out, "APU                {}", arch.apu.map_or("not in the table", Apu::name))?;
     writeln!(out, "unified memory     {} (cache coherent: {})", arch.uma, arch.cache_coherent)?;
     writeln!(out, "GPU upload heaps   {upload_heap}")?;
     writeln!(
         out,
-        "memory             RAM {} MB; GPU local budget {} MB, non-local {} MB, dedicated (carve-out) {} MB",
+        "memory             installed {} MB, Windows sees {} MB; GPU local budget {} MB, non-local {} MB, dedicated (carve-out) {} MB",
         ram >> 20,
+        windows_ram >> 20,
         budgets.0 >> 20,
         budgets.1 >> 20,
         budgets.2 >> 20
@@ -405,8 +430,17 @@ pub fn probe() -> anyhow::Result<String> {
         writeln!(
             out,
             "layer GPU budget   capped at {} MB (LARP_UMA_BUDGET_MB overrides; 0: no cap)",
-            budget_cap_for(ram, std::env::var("LARP_UMA_BUDGET_MB").ok().and_then(|v| v.trim().parse().ok()))
+            budget_cap_for(ram, arch.carve_out, std::env::var("LARP_UMA_BUDGET_MB").ok().and_then(|v| v.trim().parse().ok()))
                 .map_or(0, |b| b >> 20)
+        )?;
+    }
+
+    if arch.uma && windows_ram > 0 && windows_ram < 14 * GIB && arch.carve_out > 4 * GIB {
+        writeln!(
+            out,
+            "warning            the GPU carve-out ({} MB) leaves Windows {} MB for itself, the title's own memory and the layer: likely too little (paging, stutter, crashes). Set the GPU memory in Armoury Crate to Auto or 4 GB: the GPU takes shared memory beyond it as it needs, up to the layer's cap.",
+            arch.carve_out >> 20,
+            windows_ram >> 20
         )?;
     }
 
@@ -520,14 +554,17 @@ mod tests {
 
     #[test]
     fn budget_caps() {
-        // ROG Ally X: 24 GB, 12 for graphics.
-        assert_eq!(budget_cap_for(24 * GIB, None), Some(12 * GIB));
+        // ROG Ally X: 24 GB, 12 for graphics, whatever the carve-out up to 12.
+        assert_eq!(budget_cap_for(24 * GIB, 4 * GIB, None), Some(12 * GIB));
+        assert_eq!(budget_cap_for(24 * GIB, 12 * GIB, None), Some(12 * GIB));
+        // A carve-out above half: all of it.
+        assert_eq!(budget_cap_for(24 * GIB, 16 * GIB, None), Some(16 * GIB));
         // ROG Ally: 16 GB.
-        assert_eq!(budget_cap_for(16 * GIB, None), Some(8 * GIB));
+        assert_eq!(budget_cap_for(16 * GIB, 0, None), Some(8 * GIB));
         // The floor.
-        assert_eq!(budget_cap_for(8 * GIB, None), Some(6 * GIB));
-        assert_eq!(budget_cap_for(24 * GIB, Some(0)), None);
-        assert_eq!(budget_cap_for(24 * GIB, Some(7000)), Some(7000 * MIB));
+        assert_eq!(budget_cap_for(8 * GIB, 0, None), Some(6 * GIB));
+        assert_eq!(budget_cap_for(24 * GIB, 0, Some(0)), None);
+        assert_eq!(budget_cap_for(24 * GIB, 0, Some(7000)), Some(7000 * MIB));
     }
 
     #[test]
