@@ -159,6 +159,13 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    // On a unified memory host (an APU) the title's own memory comes out of the same RAM:
+    // the layer's GPU side is held to `crate::uma::budget_cap` as if the launch had asked for it.
+    let asked = match (asked, crate::uma::budget_cap()) {
+        (0, Some(cap)) => cap,
+        (a, Some(cap)) => a.min(cap),
+        (a, None) => a,
+    };
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,

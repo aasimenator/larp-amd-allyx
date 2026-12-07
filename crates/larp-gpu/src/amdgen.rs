@@ -51,6 +51,64 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     }
 }
 
+/// An AMD APU (integrated graphics on one die with the CPU, sharing its memory: the console's
+/// own shape) by its PCI device id. Handheld PCs are these: the ROG Ally and Ally X (Ryzen Z1
+/// Extreme, Phoenix), the ROG Xbox Ally X (Ryzen AI Z2 Extreme, Strix Point), Legion Go
+/// (Z1 Extreme) and others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Apu {
+    /// Rembrandt (Radeon 680M, 660M): RDNA 2.
+    Rembrandt,
+    /// Phoenix and Hawk Point (Radeon 780M, 760M; Ryzen Z1 Extreme): RDNA 3.
+    Phoenix,
+    /// Phoenix 2 (Radeon 740M; Ryzen Z1): RDNA 3.
+    Phoenix2,
+    /// Strix Point (Radeon 890M, 880M; Ryzen AI Z2 Extreme): RDNA 3.5.
+    StrixPoint,
+    /// Strix Halo (Radeon 8060S, 8050S): RDNA 3.5.
+    StrixHalo,
+}
+
+impl Apu {
+    /// The name for the log.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Apu::Rembrandt => "Rembrandt APU (Radeon 680M/660M, RDNA 2)",
+            Apu::Phoenix => "Phoenix APU (Radeon 780M/760M, Ryzen Z1 Extreme, RDNA 3)",
+            Apu::Phoenix2 => "Phoenix 2 APU (Radeon 740M, Ryzen Z1, RDNA 3)",
+            Apu::StrixPoint => "Strix Point APU (Radeon 890M/880M, Ryzen AI Z2 Extreme, RDNA 3.5)",
+            Apu::StrixHalo => "Strix Halo APU (Radeon 8060S/8050S, RDNA 3.5)",
+        }
+    }
+
+    /// The shader generation the APU's graphics share with discrete cards (RDNA 3.5 is
+    /// RDNA 3's instruction set for the translator's workarounds).
+    pub(crate) fn generation(self) -> AmdGen {
+        match self {
+            Apu::Rembrandt => AmdGen::Rdna2,
+            Apu::Phoenix | Apu::Phoenix2 | Apu::StrixPoint | Apu::StrixHalo => AmdGen::Rdna3,
+        }
+    }
+}
+
+/// The AMD APU with PCI device id `device_id`, if the table knows it.
+pub(crate) fn apu(device_id: u32) -> Option<Apu> {
+    match device_id {
+        0x1681 => Some(Apu::Rembrandt),
+        0x15bf => Some(Apu::Phoenix),
+        0x15c8 => Some(Apu::Phoenix2),
+        0x150e => Some(Apu::StrixPoint),
+        0x1586 => Some(Apu::StrixHalo),
+        _ => None,
+    }
+}
+
+/// The generation of the AMD GPU with PCI device id `device_id`: a discrete card's
+/// ([`generation`]), else an APU's ([`apu`]).
+pub(crate) fn generation_or_apu(device_id: u32) -> Option<AmdGen> {
+    generation(device_id).or_else(|| apu(device_id).map(Apu::generation))
+}
+
 /// Whether the RX 6000 workarounds go on: by the generation where the table knows the card, else
 /// (an unknown id, RDNA 1) by the driver rule, no byte offset views.
 pub(crate) fn rdna2_workarounds(generation: Option<AmdGen>, byte_offset_views: bool) -> bool {
@@ -99,6 +157,20 @@ mod tests {
         assert_eq!(generation(0x164e), None); // Ryzen 7000 desktop graphics
         assert_eq!(generation(0x7380), None);
         assert_eq!(generation(0x0000), None);
+    }
+
+    #[test]
+    fn apus_by_device_id() {
+        assert_eq!(apu(0x15bf), Some(Apu::Phoenix)); // ROG Ally X: Ryzen Z1 Extreme, 780M
+        assert_eq!(apu(0x15c8), Some(Apu::Phoenix2)); // ROG Ally: Ryzen Z1
+        assert_eq!(apu(0x150e), Some(Apu::StrixPoint)); // ROG Xbox Ally X: Ryzen AI Z2 Extreme
+        assert_eq!(apu(0x744c), None); // a discrete card is no APU
+        assert_eq!(generation_or_apu(0x15bf), Some(AmdGen::Rdna3));
+        assert_eq!(generation_or_apu(0x1681), Some(AmdGen::Rdna2));
+        assert_eq!(generation_or_apu(0x7550), Some(AmdGen::Rdna4));
+        assert_eq!(generation_or_apu(0x7380), None);
+        // The Ally X's 780M no longer falls to the driver rule: RDNA 3, no RX 6000 workarounds.
+        assert!(!rdna2_workarounds(generation_or_apu(0x15bf), false));
     }
 
     #[test]

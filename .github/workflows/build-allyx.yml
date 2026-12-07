@@ -1,0 +1,38 @@
+# Builds larp.exe on GitHub's Windows machines, for anyone without a Windows build setup.
+# Runs on every push to the allyx branch, and by hand from the Actions tab (Run workflow).
+# The result is under the run's Artifacts: larp-allyx.zip with larp.exe and allyx.cmd.
+name: build-allyx
+
+on:
+  push:
+    branches: [allyx]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml names the exact version and the Windows target;
+      # rustup installs them on first use.
+      - name: Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build larp.exe
+        run: cargo build --release -p larp
+
+      - name: Gather files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\release\larp.exe out\
+          Copy-Item package\allyx\allyx.cmd out\
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-allyx
+          path: out\

@@ -1928,7 +1928,9 @@ fn create() -> windows::core::Result<Host> {
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
         // `crate::byteviews`). An RX 9000 card with an old driver lacks them too (#80).
-        let generation = ids.filter(|_| is_amd).and_then(|(_, device)| crate::amdgen::generation(device));
+        // An APU (ROG Ally X: Ryzen Z1 Extreme, 0x15bf) is known by its own table (`amdgen::apu`).
+        let generation = ids.filter(|_| is_amd).and_then(|(_, device)| crate::amdgen::generation_or_apu(device));
+        crate::uma::detect(&device, ids);
         let byte_offset_views = {
             let mut options = [0i32; 4];
             device
@@ -2008,7 +2010,7 @@ fn create() -> windows::core::Result<Host> {
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
-unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+pub(crate) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;

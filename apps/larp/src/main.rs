@@ -151,6 +151,11 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// APUs and handhelds (ROG Ally X): whether the GPU shares the CPU's memory, the memory
+    /// budget the layer will hold to, and whether the GPU can read CPU memory in place with no
+    /// copy (the direct-mapped path), with its bandwidth. Runs without the game.
+    #[cfg(windows)]
+    UmaProbe,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -230,6 +235,11 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        #[cfg(windows)]
+        Command::UmaProbe => {
+            print!("{}", larp_hle::uma::probe()?);
+            Ok(())
+        }
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let own = std::env::current_exe()
